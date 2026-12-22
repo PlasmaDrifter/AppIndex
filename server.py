@@ -6,6 +6,7 @@ Serves the web dashboard, REST API, icon resolver, and desktop file inspector.
 from contextlib import asynccontextmanager
 import configparser
 import csv
+import datetime
 import glob
 import io
 import json
@@ -33,7 +34,7 @@ except ImportError:
     ImageOps = None
 
 from scanner import scan_all_applications
-from usage_tracker import start_background_usage_sync
+from usage_tracker import start_background_usage_sync, sync_journal_history
 from auto_exporter import (
     get_auto_export_config,
     save_auto_export_config,
@@ -45,8 +46,159 @@ from auto_exporter import (
 
 logger = logging.getLogger("appindex.server")
 
-APP_VERSION = "0.5.9"
+APP_VERSION = "0.6.0"
 GITHUB_REPO = "PlasmaDrifter/AppIndex"
+
+BOOT_SCAN_DELAY_SECONDS = 300  # 5 minutes after system boot
+DAILY_SCAN_HOUR = 18
+DAILY_SCAN_MINUTE = 0
+_SCAN_SCHEDULER_POLL_SECONDS = 30.0
+_SCAN_SCHEDULER_THREAD: Optional[threading.Thread] = None
+_SCAN_SCHEDULER_STOP = threading.Event()
+_LAST_DAILY_SCAN_DATE: Optional[str] = None
+
+
+def get_system_uptime_seconds() -> Optional[float]:
+    """Return system uptime in seconds from /proc/uptime, or None if unavailable."""
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            first_token = f.read().split()[0]
+        return max(0.0, float(first_token))
+    except Exception:
+        return None
+
+
+def get_remaining_boot_delay(
+    uptime_seconds: Optional[float],
+    delay_seconds: float = BOOT_SCAN_DELAY_SECONDS,
+) -> float:
+    """Return seconds left before the post-boot scan window opens (0 if already past)."""
+    if uptime_seconds is None or uptime_seconds >= delay_seconds:
+        return 0.0
+    return max(0.0, delay_seconds - uptime_seconds)
+
+
+def compute_next_daily_scan(
+    now: Optional[datetime.datetime] = None,
+    hour: int = DAILY_SCAN_HOUR,
+    minute: int = DAILY_SCAN_MINUTE,
+) -> datetime.datetime:
+    """Return the next local datetime matching hour:minute:00 strictly after now."""
+    current = now or datetime.datetime.now()
+    target = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= current:
+        target += datetime.timedelta(days=1)
+    return target
+
+
+def _is_daily_scan_due(
+    now: datetime.datetime,
+    last_scan_ts: float,
+    last_daily_key: Optional[str],
+    hour: int = DAILY_SCAN_HOUR,
+    minute: int = DAILY_SCAN_MINUTE,
+) -> bool:
+    """Return True when today's scheduled daily scan time has passed without a scan since."""
+    today_str = now.strftime("%Y-%m-%d")
+    if last_daily_key == today_str:
+        return False
+    today_target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if now < today_target:
+        return False
+    if last_scan_ts >= today_target.timestamp():
+        return False
+    return True
+
+
+def _get_cached_last_scan_info() -> Tuple[float, str]:
+    """Read last_scan_timestamp and last_scan_date from the in-memory cache."""
+    with _CACHE_LOCK:
+        if not _CACHED_DATA:
+            return 0.0, ""
+        stats = _CACHED_DATA.get("stats") or {}
+        ts = float(stats.get("last_scan_timestamp") or 0.0)
+        date_str = str(stats.get("last_scan_date") or "")
+        return ts, date_str
+
+
+def perform_scheduled_scan(reason: str) -> Dict[str, Any]:
+    """Refresh usage metrics, run a full application scan, prewarm icons, and notify auto-export."""
+    logger.info("Starting scheduled rescan (%s)...", reason)
+    try:
+        sync_journal_history(force_full=False)
+    except Exception as exc:
+        logger.warning("Usage sync failed before scheduled rescan (%s): %s", reason, exc)
+
+    result = get_cached_or_scan(force_refresh=True, recent_hours=None)
+    apps = result.get("applications", [])
+    prewarm_application_icons(apps)
+    on_inventory_rescan(apps)
+    logger.info("Scheduled rescan (%s) complete: %d applications.", reason, len(apps))
+    return result
+
+
+def _scan_scheduler_loop() -> None:
+    """Run one scan 5 minutes after boot (if recently booted) and once daily at 18:00 local time."""
+    global _LAST_DAILY_SCAN_DATE
+    logger.info(
+        "Background scan scheduler started (post-boot delay=%ds, daily=%02d:%02d).",
+        BOOT_SCAN_DELAY_SECONDS,
+        DAILY_SCAN_HOUR,
+        DAILY_SCAN_MINUTE,
+    )
+
+    uptime = get_system_uptime_seconds()
+    boot_delay = get_remaining_boot_delay(uptime)
+    if boot_delay > 0:
+        logger.info("System uptime is %.0fs; waiting %.0fs before post-boot scan.", uptime or 0.0, boot_delay)
+        while not _SCAN_SCHEDULER_STOP.is_set():
+            current_uptime = get_system_uptime_seconds()
+            remaining = get_remaining_boot_delay(current_uptime)
+            if remaining <= 0:
+                break
+            _SCAN_SCHEDULER_STOP.wait(timeout=min(remaining, _SCAN_SCHEDULER_POLL_SECONDS))
+
+        if _SCAN_SCHEDULER_STOP.is_set():
+            return
+
+        try:
+            perform_scheduled_scan("post-boot")
+        except Exception as exc:
+            logger.error("Post-boot scheduled scan failed: %s", exc)
+
+    while not _SCAN_SCHEDULER_STOP.is_set():
+        try:
+            now = datetime.datetime.now()
+            last_scan_ts, _ = _get_cached_last_scan_info()
+            if _is_daily_scan_due(now, last_scan_ts, _LAST_DAILY_SCAN_DATE):
+                _LAST_DAILY_SCAN_DATE = now.strftime("%Y-%m-%d")
+                perform_scheduled_scan(f"daily {DAILY_SCAN_HOUR:02d}:{DAILY_SCAN_MINUTE:02d}")
+        except Exception as exc:
+            logger.error("Daily scheduled scan failed: %s", exc)
+
+        now_after = datetime.datetime.now()
+        next_run = compute_next_daily_scan(now_after)
+        wait_secs = max(1.0, min(_SCAN_SCHEDULER_POLL_SECONDS, (next_run - now_after).total_seconds()))
+        _SCAN_SCHEDULER_STOP.wait(timeout=wait_secs)
+
+
+def start_scan_scheduler() -> None:
+    """Start the background scan scheduler daemon thread."""
+    global _SCAN_SCHEDULER_THREAD
+    if _SCAN_SCHEDULER_THREAD is not None and _SCAN_SCHEDULER_THREAD.is_alive():
+        return
+    _SCAN_SCHEDULER_STOP.clear()
+    _SCAN_SCHEDULER_THREAD = threading.Thread(
+        target=_scan_scheduler_loop,
+        name="AppIndexScanScheduler",
+        daemon=True,
+    )
+    _SCAN_SCHEDULER_THREAD.start()
+
+
+def stop_scan_scheduler() -> None:
+    """Signal the background scan scheduler to stop."""
+    _SCAN_SCHEDULER_STOP.set()
 
 
 def _warm_startup_caches() -> None:
@@ -57,13 +209,17 @@ def _warm_startup_caches() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Manage background usage sync, auto-export scheduler, and non-blocking cache warm-up."""
-    start_background_usage_sync()
+    """Manage background usage sync, auto-export scheduler, scan scheduler, and cache warm-up."""
     start_auto_export_scheduler()
-    threading.Thread(target=_warm_startup_caches, daemon=True).start()
+    boot_delay = get_remaining_boot_delay(get_system_uptime_seconds())
+    if boot_delay <= 0:
+        start_background_usage_sync()
+        threading.Thread(target=_warm_startup_caches, daemon=True).start()
+    start_scan_scheduler()
     try:
         yield
     finally:
+        stop_scan_scheduler()
         stop_auto_export_scheduler()
 
 
@@ -978,7 +1134,13 @@ async def favicon():
 @app.get("/api/status")
 def status_api():
     """Health check endpoint."""
-    return {"status": "ok", "version": APP_VERSION}
+    last_scan_ts, last_scan_date = _get_cached_last_scan_info()
+    return {
+        "status": "ok",
+        "version": APP_VERSION,
+        "last_scan_timestamp": last_scan_ts,
+        "last_scan_date": last_scan_date,
+    }
 
 
 @app.get("/api/apps")
@@ -1261,6 +1423,12 @@ if os.path.isdir(STATIC_DIR):
 
 def start_server(host: str = "127.0.0.1", port: int = 8765):
     """Start the Uvicorn web server."""
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:     %(name)s: %(message)s"))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 

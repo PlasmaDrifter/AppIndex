@@ -665,6 +665,76 @@ class TestRegressionFixes(unittest.TestCase):
         self.assertGreater(len(helper_apps), 0)
         self.assertTrue(any(app_item.get("categories") for app_item in helper_apps))
 
+    def test_scan_includes_last_scan_metadata(self):
+        import re
+
+        res = scan_all_applications()
+        stats = res["stats"]
+        self.assertIn("last_scan_timestamp", stats)
+        self.assertIn("last_scan_date", stats)
+        self.assertGreater(stats["last_scan_timestamp"], 0)
+        self.assertRegex(stats["last_scan_date"], re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$"))
+
+    def test_boot_delay_and_daily_scan_scheduling(self):
+        import datetime
+        import server
+
+        self.assertEqual(server.get_remaining_boot_delay(None), 0.0)
+        self.assertEqual(server.get_remaining_boot_delay(300.0), 0.0)
+        self.assertEqual(server.get_remaining_boot_delay(450.0), 0.0)
+        self.assertAlmostEqual(server.get_remaining_boot_delay(45.0), 255.0)
+
+        before = datetime.datetime(2026, 12, 21, 17, 59, 59)
+        self.assertEqual(
+            server.compute_next_daily_scan(before),
+            datetime.datetime(2026, 12, 21, 18, 0, 0),
+        )
+        exact = datetime.datetime(2026, 12, 21, 18, 0, 0)
+        self.assertEqual(
+            server.compute_next_daily_scan(exact),
+            datetime.datetime(2026, 12, 22, 18, 0, 0),
+        )
+        after = datetime.datetime(2026, 12, 21, 19, 30, 0)
+        self.assertEqual(
+            server.compute_next_daily_scan(after),
+            datetime.datetime(2026, 12, 22, 18, 0, 0),
+        )
+
+        morning_ts = datetime.datetime(2026, 12, 21, 9, 0, 0).timestamp()
+        post_1800_ts = datetime.datetime(2026, 12, 21, 18, 2, 0).timestamp()
+        self.assertFalse(server._is_daily_scan_due(before, morning_ts, None))
+        self.assertTrue(server._is_daily_scan_due(exact, morning_ts, None))
+        self.assertTrue(server._is_daily_scan_due(after, morning_ts, "2026-12-20"))
+        self.assertFalse(server._is_daily_scan_due(after, morning_ts, "2026-12-21"))
+        self.assertFalse(server._is_daily_scan_due(after, post_1800_ts, None))
+
+    def test_status_endpoint_includes_last_scan(self):
+        from fastapi.testclient import TestClient
+        import server
+
+        client = TestClient(server.app)
+        resp = client.get("/api/status")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertIn("last_scan_timestamp", body)
+        self.assertIn("last_scan_date", body)
+
+    def test_nav_control_ordering_in_html(self):
+        import os
+
+        index_path = os.path.join(os.path.dirname(__file__), "static", "index.html")
+        with open(index_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        idx_last_scan = html.index('id="last-scan-indicator"')
+        idx_rescan = html.index('id="btn-refresh"')
+        idx_services = html.index('id="nav-services-link"')
+        idx_export = html.index('id="btn-export"')
+
+        self.assertLess(idx_last_scan, idx_rescan)
+        self.assertLess(idx_rescan, idx_services)
+        self.assertLess(idx_services, idx_export)
+
 
 if __name__ == "__main__":
     unittest.main()

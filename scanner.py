@@ -1572,6 +1572,7 @@ def scan_all_applications(recent_hours: int = 48) -> Dict[str, Any]:
     applications.sort(key=lambda a: (not a["in_menu"], a["name"].lower()))
 
     # Build summary stats
+    scan_ts = time.time()
     stats = {
         "total": len(applications),
         "in_menu": sum(1 for a in applications if a["in_menu"]),
@@ -1589,6 +1590,8 @@ def scan_all_applications(recent_hours: int = 48) -> Dict[str, Any]:
         "unmanaged": sum(1 for a in applications if a["source_type"] == "unmanaged"),
         "recently_updated": sum(1 for a in applications if a.get("is_recent_update")),
         "recent_hours": max(1, int(recent_hours)),
+        "last_scan_timestamp": scan_ts,
+        "last_scan_date": format_timestamp(scan_ts),
         "distro": distro_info,
     }
 

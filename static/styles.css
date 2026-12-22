@@ -179,6 +179,20 @@ body {
   height: 14px;
 }
 
+.nav-last-scan {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  padding-right: 4px;
+  user-select: none;
+}
+
+.nav-last-scan:empty {
+  display: none;
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;
@@ -3400,6 +3414,9 @@ body.density-spacious .app-icon {
 
 /* Responsive */
 @media (max-width: 768px) {
+  .nav-last-scan {
+    display: none;
+  }
   .top-nav { padding: 12px 16px; }
   .main-content { padding: 8px 16px 12px; }
   .apps-grid { grid-template-columns: 1fr; }

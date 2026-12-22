@@ -27,6 +27,7 @@ const viewTableBtn = document.getElementById("view-table-btn");
 const toggleHidden = document.getElementById("toggle-hidden");
 const btnPinHidden = document.getElementById("btn-pin-hidden");
 const btnRefresh = document.getElementById("btn-refresh");
+const lastScanIndicator = document.getElementById("last-scan-indicator");
 const btnExport = document.getElementById("btn-export");
 const toast = document.getElementById("toast");
 
@@ -951,8 +952,32 @@ function formatRelativeTime(epoch) {
   return `${years}y ago`;
 }
 
+function formatLocalDateTime(epoch) {
+  if (!epoch) return "";
+  const d = new Date(epoch * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function updateLastScanUI() {
+  if (!lastScanIndicator) return;
+  const ts = Number(appStats.last_scan_timestamp || 0);
+  const dateStr = appStats.last_scan_date || (ts > 0 ? formatLocalDateTime(ts) : "");
+  if (!dateStr) {
+    lastScanIndicator.textContent = "";
+    lastScanIndicator.title = "Last scan time";
+    return;
+  }
+  lastScanIndicator.textContent = `Last scan: ${dateStr}`;
+  const rel = ts > 0 ? formatRelativeTime(Math.floor(ts)) : "";
+  const relSuffix = rel ? ` (${rel})` : "";
+  lastScanIndicator.title = `Last scanned: ${dateStr}${relSuffix}\nAutomatic scans: 5m after reboot, daily at 18:00`;
+}
+
 // Update counters in tabs
 function updateStatsUI() {
+  updateLastScanUI();
   const countAll = document.getElementById("count-all");
   if (countAll) countAll.textContent = appStats.total ?? allApps.length;
   const countRecent = document.getElementById("count-recent");
